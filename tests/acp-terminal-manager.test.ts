@@ -5,14 +5,14 @@ import { mkdir, mkdtemp, readFile, rename, rm, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { createAgentDriverContext } from "../src/core/agent-driver-backend";
+import { DriverEventRejectedError } from "../src/core/driver-runtime-io";
 import { createDisabledLogger } from "../src/observability";
 import type { DriverEventInput } from "../src/protocol/events";
 import { createDriverId, isDriverId } from "../src/protocol/id";
-import { DriverEventRejectedError } from "../src/core/driver-runtime-io";
-import { spawnLinuxProcessTreeWatchdog } from "../src/runtimes/child-process";
 import { AcpPathScope } from "../src/runtimes/acp/acp-path-scope";
 import { AcpTerminalManager } from "../src/runtimes/acp/acp-terminal-manager";
-import { createAgentDriverContext } from "../src/core/agent-driver-backend";
+import { spawnLinuxProcessTreeWatchdog } from "../src/runtimes/child-process";
 import { settlePromiseWithTimeout } from "../src/utils/async";
 import { driverStartInput } from "./driver-boot-payload-fixture";
 
@@ -1336,11 +1336,13 @@ while (!existsSync(${JSON.stringify(workerPidPath)})) Atomics.wait(sleeper, 0, 0
     try {
       await expect(
         harness.manager.create(harness.context, {
+          // Write the pid from the shell before exec so cleanup SIGKILL cannot
+          // win the race against JS startup under a loaded monorepo test run.
           args: [
-            "-e",
-            `require("node:fs").writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));setInterval(() => {}, 1000);`,
+            "-c",
+            `printf '%s' "$$" > ${JSON.stringify(pidPath)} && exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify("setInterval(() => {}, 1000)")}`,
           ],
-          command: process.execPath,
+          command: "/bin/bash",
         }),
       ).rejects.toThrow("creation cleanup failed");
       const pid = await waitForPidFile(pidPath);
