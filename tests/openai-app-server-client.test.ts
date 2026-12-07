@@ -2052,7 +2052,13 @@ setInterval(() => {}, 1000);
         await expect(drain).rejects.toThrow("message queue limit exceeded");
       } else {
         await drain;
-        expect(await Bun.file(join(harness.directory, "burst-flushed")).exists()).toBe(true);
+        // stdout.write's flush callback can land after drain resolves under load.
+        const flushed = join(harness.directory, "burst-flushed");
+        const deadline = Date.now() + 2_000;
+        while (!(await Bun.file(flushed).exists()) && Date.now() < deadline) {
+          await Bun.sleep(10);
+        }
+        expect(await Bun.file(flushed).exists()).toBe(true);
       }
       expect(handled).toBe(Math.min(messageCount, 1_024));
       if (rejected) {
