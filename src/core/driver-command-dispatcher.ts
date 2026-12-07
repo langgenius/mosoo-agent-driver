@@ -32,10 +32,6 @@ import {
 import { pushDriverDiagnosticEvent } from "./driver-diagnostics";
 import type { DriverPermissionBroker } from "./driver-permission-broker";
 import {
-  createDurableMcpSucceededSettlement,
-  requireDurableMcpResultIdentity,
-} from "./external-tool-effect-settlement";
-import {
   DRIVER_EVENT_DELIVERY_TIMEOUT_MS,
   pushLosslessEvents,
   type DriverRuntimeIo,
@@ -44,6 +40,10 @@ import type { DriverRuntimeStateMachine } from "./driver-runtime-state";
 import { isDriverTurnCancelledError } from "./driver-runtime-state";
 import type { DriverInputOutcome, DriverRunTicket } from "./driver-terminal-state";
 import type { DriverTurnCancellationSource } from "./driver-turn-cancelled-error";
+import {
+  createDurableMcpSucceededSettlement,
+  requireDurableMcpResultIdentity,
+} from "./external-tool-effect-settlement";
 
 interface DriverCommandDispatcherOptions {
   backend: AgentDriverBackend;
