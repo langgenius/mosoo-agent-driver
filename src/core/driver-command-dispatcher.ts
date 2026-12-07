@@ -24,15 +24,18 @@ import {
 import { promiseWithTimeout, raceWithAbort, sleepPromise } from "../utils/async";
 import type { AgentDriverBackend, AgentDriverContext } from "./agent-driver-backend";
 import {
+  type CommandReceipt,
   deliverRunTerminal,
   DriverCommandDelivery,
   TerminalCommandDeliveryError,
 } from "./driver-command-delivery";
-import type { CommandReceipt } from "./driver-command-delivery";
 import { pushDriverDiagnosticEvent } from "./driver-diagnostics";
 import type { DriverPermissionBroker } from "./driver-permission-broker";
-import { DRIVER_EVENT_DELIVERY_TIMEOUT_MS, pushLosslessEvents } from "./driver-runtime-io";
-import type { DriverRuntimeIo } from "./driver-runtime-io";
+import {
+  DRIVER_EVENT_DELIVERY_TIMEOUT_MS,
+  pushLosslessEvents,
+  type DriverRuntimeIo,
+} from "./driver-runtime-io";
 import type { DriverRuntimeStateMachine } from "./driver-runtime-state";
 import { isDriverTurnCancelledError } from "./driver-runtime-state";
 import type { DriverInputOutcome, DriverRunTicket } from "./driver-terminal-state";
@@ -1402,10 +1405,7 @@ export class DriverCommandDispatcher {
     command: Extract<RuntimeCommand, { kind: "input.start" }>,
     ticket: DriverRunTicket,
     cancellation: PendingInput["cancellation"],
-  ): Promise<{
-    publishResult: (() => Promise<void>) | null;
-    releaseReason: "command_acked" | "driver_failing";
-  }> {
+  ): Promise<"command_acked" | "driver_failing"> {
     let outcome: DriverInputOutcome;
     try {
       if (cancellation !== null) {
@@ -1434,34 +1434,24 @@ export class DriverCommandDispatcher {
 
     const settlement = socket.settleRunInput(ticket, outcome);
     if (settlement.status === "resolved") {
-      // Publish the host-visible command result only after releaseRun so
-      // dispatch() cannot observe a stale currentRunId (custom eventSink
-      // commandUpdate awaits add microtask hops that otherwise win the race).
-      return {
-        publishResult: () =>
-          this.#commandDelivery.finish(runtimeContext, command, {
-            result: {
-              requestId: command.requestId,
-            },
-            status: "completed",
-          }),
-        releaseReason: "command_acked",
-      };
+      await this.#commandDelivery.finish(runtimeContext, command, {
+        result: {
+          requestId: command.requestId,
+        },
+        status: "completed",
+      });
+      return "command_acked";
     }
     if (settlement.status === "cancelled") {
-      return {
-        publishResult: async () => {
-          await this.#commandDelivery.finish(runtimeContext, command, {
-            status: "cancelled",
-          });
-          runtimeContext.logger.info("driver.runtime.input.cancelled", {
-            commandId: command.commandId,
-            commandKind: command.kind,
-            driverInstanceId: this.#driverInstanceId,
-          });
-        },
-        releaseReason: "command_acked",
-      };
+      await this.#commandDelivery.finish(runtimeContext, command, {
+        status: "cancelled",
+      });
+      runtimeContext.logger.info("driver.runtime.input.cancelled", {
+        commandId: command.commandId,
+        commandKind: command.kind,
+        driverInstanceId: this.#driverInstanceId,
+      });
+      return "command_acked";
     }
 
     const commandFailure = toCommandFailure(command, settlement.failure);
@@ -1495,7 +1485,7 @@ export class DriverCommandDispatcher {
     this.#rememberRunFailure(commandFailure);
     await this.#shutdown(socket, commandFailure.code);
     this.#shutdownCompleted = true;
-    return { publishResult: null, releaseReason: "driver_failing" };
+    return "driver_failing";
   }
 
   async #runInputTask(
@@ -1507,17 +1497,14 @@ export class DriverCommandDispatcher {
     cancellation: PendingInput["cancellation"] = null,
   ): Promise<void> {
     let releaseReason: "command_acked" | "driver_failing" = "driver_failing";
-    let publishResult: (() => Promise<void>) | null = null;
     try {
-      const completion = await this.#runInputCommand(
+      releaseReason = await this.#runInputCommand(
         runtimeContext,
         socket,
         command,
         ticket,
         cancellation,
       );
-      publishResult = completion.publishResult;
-      releaseReason = completion.releaseReason;
     } finally {
       socket.releaseRun(ticket, releaseReason);
       this.#clearRunMcpState(socket, ticket.runId);
@@ -1525,9 +1512,6 @@ export class DriverCommandDispatcher {
         this.#activeRunTicket = null;
       }
       this.#runtimeState.endRun(generation);
-    }
-    if (publishResult !== null) {
-      await publishResult();
     }
   }
 }

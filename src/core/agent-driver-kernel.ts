@@ -1,3 +1,4 @@
+import type { AgentDriverEventSink } from "../host-ports";
 import { createDisabledLogger } from "../observability";
 import type { Logger } from "../observability";
 import type { DriverEventInput } from "../protocol/events";
@@ -18,7 +19,6 @@ import type {
   AgentDriverContextPortOverrides,
 } from "./agent-driver-backend";
 import { createAgentDriverContext } from "./agent-driver-backend";
-import type { AgentDriverEventSink } from "../host-ports";
 import { AsyncValueQueue } from "./async-value-queue";
 import { DriverCommandDispatcher } from "./driver-command-dispatcher";
 import { DriverPermissionBroker } from "./driver-permission-broker";
@@ -88,6 +88,8 @@ export class AgentDriverKernelCore implements AgentDriverKernel, DriverRuntimeIo
   readonly #commandsById = new Map<string, RuntimeCommand>();
   readonly #externalToolEffectLedger: DriverRuntimeExternalToolEffectPort | undefined;
   readonly #commandResults = new Map<string, PromiseWithResolvers<KernelCommandResult>>();
+  /** Settled after releaseRun so await dispatch() cannot observe a stale currentRunId. */
+  #deferredDispatchSettlements: Array<() => void> = [];
   readonly #commands = new AsyncValueQueue<RuntimeCommand>(
     "command",
     KERNEL_QUEUE_MAX_SIZE,
@@ -174,6 +176,7 @@ export class AgentDriverKernelCore implements AgentDriverKernel, DriverRuntimeIo
       return;
     }
 
+    const commandKind = command.kind;
     this.#commandsById.delete(update.commandId);
     this.#commandResults.delete(update.commandId);
 
@@ -182,7 +185,17 @@ export class AgentDriverKernelCore implements AgentDriverKernel, DriverRuntimeIo
       return;
     }
 
-    result.resolve(update.status === "completed" ? update.result : undefined);
+    const settle = () => {
+      result.resolve(update.status === "completed" ? update.result : undefined);
+    };
+    // Input completions publish commandUpdate while the run is still active (command
+    // boundary). Defer resolving dispatch until releaseRun so awaiters cannot observe
+    // a stale currentRunId. Non-input commands are not tied to releaseRun.
+    if (commandKind === "input.start" && this.#terminalState.currentRunId() !== null) {
+      this.#deferredDispatchSettlements.push(settle);
+      return;
+    }
+    settle();
   }
 
   async claimExternalToolEffect(
@@ -245,6 +258,15 @@ export class AgentDriverKernelCore implements AgentDriverKernel, DriverRuntimeIo
     this.#terminalState.releaseRun(ticket, reason);
     if (this.#runTicket === ticket) {
       this.#runTicket = null;
+    }
+    this.#flushDeferredDispatchSettlements();
+  }
+
+  #flushDeferredDispatchSettlements(): void {
+    const settlements = this.#deferredDispatchSettlements;
+    this.#deferredDispatchSettlements = [];
+    for (const settle of settlements) {
+      settle();
     }
   }
 
@@ -799,6 +821,7 @@ export class AgentDriverKernelCore implements AgentDriverKernel, DriverRuntimeIo
   }
 
   #rejectPendingCommands(error: unknown): void {
+    this.#deferredDispatchSettlements = [];
     for (const result of this.#commandResults.values()) {
       result.reject(error);
     }
